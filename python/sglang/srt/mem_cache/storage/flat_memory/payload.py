@@ -60,6 +60,21 @@ class PlanSegments(msgspec.Struct, frozen=True):
     def counts(self) -> list[int]:
         return [len(self.rows[pool]) for pool in self.pools]
 
+    def only_layers(self, layers: frozenset[int]) -> PlanSegments:
+        keep = [i for i, layer in enumerate(self.layers) if layer in layers]
+        pick = lambda values: [values[i] for i in keep]  # noqa: E731
+        return PlanSegments(
+            prefixes=pick(self.prefixes),
+            bases=pick(self.bases),
+            row_bytes=pick(self.row_bytes),
+            lengths=pick(self.lengths),
+            padded=pick(self.padded),
+            pools=pick(self.pools),
+            layers=pick(self.layers),
+            page_keys=self.page_keys,
+            rows=self.rows,
+        )
+
 
 class PlanBatch(msgspec.Struct, frozen=True):
     """Fragments [begin, end) of a native FragmentPlan."""
@@ -398,6 +413,41 @@ class PayloadLayout:
             rows=[[int(row) for _, row in pages] for _, _, pages in prepared],
         )
 
+    def layer_owners(self, transfers: list[PoolTransfer], *, parts: int) -> dict[int, int]:
+        # FLAT_MEMORY: Contiguous runs of the restore's model layers, one per
+        # rank; layer-major extents make each run a few large sequential reads.
+        layers = sorted(
+            {layer for t in transfers for layer in self._specs_by_layer[t.name]}
+        )
+        return {layer: i * parts // len(layers) for i, layer in enumerate(layers)}
+
+    def exchange_views(self, transfers: list[PoolTransfer]) -> list:
+        # FLAT_MEMORY: (layer, [pages, length] uint8 view, page index) per
+        # (pool, spec), in an order every rank of the restore shares.
+        views = []
+        for name, entry, pages in self._prepare(transfers):
+            if not pages:
+                continue
+            span = entry._row_span
+            for layer, indices in self._specs_by_layer[name].items():
+                for index in indices:
+                    spec = self.specs[name][index]
+                    buffer = entry.components[spec.component][spec.buffer]
+                    size = buffer.element_size()
+                    stride = buffer.stride(0) * size * span
+                    storage = torch.empty(0, dtype=torch.uint8, device=buffer.device)
+                    storage.set_(buffer.untyped_storage())
+                    view = storage.as_strided(
+                        (buffer.shape[0] // span, spec.length),
+                        (stride, 1),
+                        buffer.storage_offset() * size + spec.offset,
+                    )
+                    rows = torch.tensor(
+                        [row // span for _, row in pages], device=buffer.device
+                    )
+                    views.append((layer, view, rows))
+        return views
+
     def _prepare(self, transfers: list[PoolTransfer]) -> list:
         prepared = []
         for transfer in transfers:
@@ -632,16 +682,24 @@ class GPUTransfer:
         medium: str = "ssd",
         on_progress: Callable[[int, int, int], None] | None = None,
         signal: tuple[int, int, int] | None = None,
+        layers: frozenset[int] | None = None,
     ) -> None:
         # FLAT_MEMORY: on_progress(done_bytes, total_bytes, layers_done_through)
         # runs after each batch, once its bytes are in place in the device pages.
         # signal = (layer-0 flag address, value, layers): read_plan stores it per layer.
+        # layers, if set, reads only those model layers (a split restore).
         self.raise_if_unsafe()
         if self._plan_mode:
-            self._read_plan(transfers, on_progress=on_progress, signal=signal)
+            self._read_plan(
+                transfers, on_progress=on_progress, signal=signal, layers=layers
+            )
             return
         budget = self.dram_read_budget if medium == "dram" else self.budget
-        fragments = list(self.layout.fragments(transfers))
+        fragments = [
+            fragment
+            for fragment in self.layout.fragments(transfers)
+            if layers is None or fragment.layer in layers
+        ]
         total_bytes = sum(fragment.padded_length for fragment in fragments)
         done_bytes = consumed = 0
         with self._context(), self._stream_context():
@@ -668,8 +726,10 @@ class GPUTransfer:
                     )
                     on_progress(done_bytes, total_bytes, through)
 
-    def _read_plan(self, transfers, *, on_progress, signal=None) -> None:
+    def _read_plan(self, transfers, *, on_progress, signal=None, layers=None) -> None:
         segments = self.layout.plan_segments(transfers)
+        if layers is not None:
+            segments = segments.only_layers(layers)
         plan = self._make_plan(segments)
         total_bytes = sum(n * p for n, p in zip(segments.counts(), segments.padded))
         done_bytes = 0
@@ -754,6 +814,65 @@ class GPUTransfer:
                 last_layer = layer
         if at > begin:
             yield PlanBatch(plan, begin, at, padded, logical, None, last_layer)
+
+    def share_layers(
+        self,
+        transfers: list[PoolTransfer],
+        *,
+        owners: dict[int, int],
+        rank: int,
+        group: Any,
+        group_ranks: list[int],
+        chunk_bytes: int,
+    ) -> int:
+        # FLAT_MEMORY: After a split restore every rank holds only its own layers;
+        # each owner broadcasts its pages to the others. All ranks call this in
+        # the same order with the same transfers. Returns bytes received.
+        views = self.layout.exchange_views(transfers)
+        received = 0
+        with self._context(), self._stream_context():
+            for owner in range(len(group_ranks)):
+                chunks, chunk, size = [], [], 0
+                for layer, view, rows in views:
+                    if owners[layer] != owner:
+                        continue
+                    nbytes = rows.numel() * view.shape[1]
+                    if chunk and size + nbytes > chunk_bytes:
+                        chunks.append((chunk, size))
+                        chunk, size = [], 0
+                    chunk.append((view, rows))
+                    size += nbytes
+                if chunk:
+                    chunks.append((chunk, size))
+                for chunk, size in chunks:
+                    received += self._broadcast_chunk(
+                        chunk,
+                        size,
+                        owner=owner,
+                        rank=rank,
+                        group=group,
+                        src=group_ranks[owner],
+                    )
+            self._sync()
+        return received
+
+    @staticmethod
+    def _broadcast_chunk(chunk, size, *, owner, rank, group, src) -> int:
+        if rank == owner:
+            buffer = torch.cat(
+                [view.index_select(0, rows).reshape(-1) for view, rows in chunk]
+            )
+        else:
+            buffer = torch.empty(size, dtype=torch.uint8, device=chunk[0][0].device)
+        torch.distributed.broadcast(buffer, src=src, group=group)
+        if rank == owner:
+            return 0
+        at = 0
+        for view, rows in chunk:
+            count = rows.numel() * view.shape[1]
+            view.index_copy_(0, rows, buffer[at : at + count].view(rows.numel(), -1))
+            at += count
+        return size
 
     @property
     def plan_mode(self) -> bool:

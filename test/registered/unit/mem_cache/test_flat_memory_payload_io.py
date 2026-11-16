@@ -206,6 +206,59 @@ def _two_layer_transfer(*, pages, staging_bytes, batch_pages=128, capacity=64 * 
     return transfer, manager, buffers, _request(list(range(pages)))
 
 
+def _split_read_worker(rank, world, init_file, results, page_size):
+    """One TP rank of a split restore: read its own layers, then exchange."""
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=world
+    )
+    try:
+        # page_size > 1: a page spans page_size token rows, as in the V4 pools.
+        layers, pages, row_bytes = 5, 3, 3 * ALIGNMENT // page_size
+        source = [
+            torch.randint(0, 256, (pages * page_size, row_bytes), dtype=torch.uint8,
+                          generator=torch.Generator().manual_seed(layer))
+            for layer in range(layers)
+        ]
+        buffers = [tensor.clone() for tensor in source]
+        entry = DevicePoolEntry(
+            name=PoolName.KV, indices_from_pool=PoolName.KV, device_pool=None,
+            components=[buffers], layer_mapping={layer: layer for layer in range(layers)},
+            page_size=page_size, rows_are_pages=page_size == 1,
+        )
+        layout = PayloadLayout(
+            pool_group=DevicePoolGroup([entry], num_layers=layers, page_size=page_size),
+            model_namespace="cpu-split-read", tp_rank=rank, tp_size=4,
+            max_io_bytes=ALIGNMENT, rank_replicated=True,
+        )
+        transfer = GPUTransfer(
+            layout=layout, manager=_CPUManager(64 * pages * row_bytes),
+            device=torch.device("cpu"), staging_bytes=8 * ALIGNMENT,
+        )
+        request = [
+            PoolTransfer(
+                name=PoolName.KV,
+                host_indices=torch.arange(pages * page_size, dtype=torch.int64),
+                keys=[f"page-{page}" for page in range(pages)],
+            )
+        ]
+        transfer.write(request)
+        for buffer in buffers:
+            buffer.zero_()
+        owners = layout.layer_owners(request, parts=world)
+        transfer.read(
+            request,
+            layers=frozenset(l for l, owner in owners.items() if owner == rank),
+        )
+        # A chunk smaller than one layer's pages forces several broadcasts.
+        transfer.share_layers(
+            request, owners=owners, rank=rank, group=None,
+            group_ranks=list(range(world)), chunk_bytes=ALIGNMENT,
+        )
+        results[rank] = all(torch.equal(a, b) for a, b in zip(buffers, source))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 def _two_pool_transfer(*, pages, swa_pages, staging_bytes, batch_pages, capacity):
     kv = [torch.full((pages, ALIGNMENT), layer, dtype=torch.uint8) for layer in range(2)]
     swa = [torch.full((pages, ALIGNMENT), 9, dtype=torch.uint8)]
@@ -1104,6 +1157,40 @@ class TestFlatPayloadIO(CustomTestCase):
             budget.acquire(1)
         self.assertIs(raised.exception, error)
 
+    def test_split_read_owners_are_contiguous_runs_of_layers(self):
+        """Each rank must get one contiguous run so its SSD reads stay sequential."""
+        transfer, _, request = _two_pool_transfer(
+            pages=1, swa_pages=1, staging_bytes=3 * ALIGNMENT, batch_pages=8,
+            capacity=16 * ALIGNMENT,
+        )
+        self.assertEqual(transfer.layout.layer_owners(request, parts=4), {0: 0, 1: 2})
+        full = transfer.layout.plan_segments(request)
+        part = full.only_layers(frozenset({1}))
+        self.assertEqual(set(part.layers), {1})
+        self.assertEqual(len(part.layers), full.layers.count(1))
+        self.assertEqual((part.page_keys, part.rows), (full.page_keys, full.rows))
+        owners = list(range(43))
+        runs = [i * 4 // len(owners) for i in range(len(owners))]
+        self.assertEqual(runs, sorted(runs))
+        self.assertEqual([runs.count(r) for r in range(4)], [11, 11, 11, 10])
+
+    def test_split_read_and_exchange_restore_every_layer_on_every_rank(self):
+        """A split restore reads each layer on one rank only; after the exchange
+        every rank must hold all layers byte for byte."""
+        import tempfile
+
+        import torch.multiprocessing as mp
+
+        world = 2
+        for page_size in (1, 2):
+            with tempfile.NamedTemporaryFile() as init:
+                results = mp.Manager().dict()
+                mp.spawn(
+                    _split_read_worker,
+                    args=(world, init.name, results, page_size),
+                    nprocs=world,
+                )
+            self.assertEqual(dict(results), {0: True, 1: True}, f"page_size={page_size}")
 
 class TestFlatLinkerWriteIO(CustomTestCase):
     def test_write_worker_source_safe_receipt_precedes_durable_completion(self):

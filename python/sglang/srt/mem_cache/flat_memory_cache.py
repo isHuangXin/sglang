@@ -294,6 +294,18 @@ class FlatMemoryCache:
         )
         if self.scope_agent_context_tokens < 0:
             raise ValueError("Flat scope_agent_context_tokens must be nonnegative")
+        # FLAT_MEMORY: DRAM-first: a long (SSD-bound) write still goes to DRAM while
+        # more than this share of DRAM is free, which stays reserved for short
+        # writes. Off by default: Table 2 places long writes on SSD regardless.
+        self.scope_dram_first = bool(config.get("scope_dram_first", False))
+        self.scope_dram_reserve_fraction = float(
+            config.get("scope_dram_reserve_fraction", 0.25)
+        )
+        if not 0.0 <= self.scope_dram_reserve_fraction <= 1.0:
+            raise ValueError("Flat scope_dram_reserve_fraction must be in [0, 1]")
+        self._dram_room, self._dram_room_checked = False, float("-inf")
+        # FLAT_MEMORY: The linker may split SSD restores across ranks; see share_read.
+        self.split_reads = bool(config.get("restore_split_ssd_reads", False))
         self._write_scope_hint = MEDIA_HINT_ANY
         self.scope_hint_tokens = {"dram": 0, "ssd": 0, "any": 0}
         # FLAT_MEMORY: FC-CIO layer-pipelined restore. Early-published pages are
@@ -330,6 +342,7 @@ class FlatMemoryCache:
         self._failed_streams: dict[str, _Prefetch] = {}
         # Requests whose stream failed recompute without storage once.
         self._no_restore_rids: set[str] = set()
+        self._deferred_commit_rids: set[str] = set()
         # FLAT_MEMORY: page key -> (node id, page hash) of the node that backed it up.
         self._page_nodes: dict[str, tuple[int, str]] = {}
         self._polls = 0
@@ -661,6 +674,12 @@ class FlatMemoryCache:
             wait_outcome="open",
             wait_finalized=0,
         )
+        if self._behind_peer(state):
+            # FLAT_MEMORY: Another request is restoring this prefix; reading it
+            # again would be dropped at commit. Rematch once that restore ends.
+            state.phase = "peer_wait"
+            self._set_wait(state, "read_pending")
+            return result
         if (
             not tail_hashes
             or len(tail_hashes) * self.cache.page_size < self.prefetch_threshold
@@ -820,6 +839,9 @@ class FlatMemoryCache:
         for state in states:
             if state.cancelled and state.phase == "ready":
                 self._forget(state)
+            elif state.phase == "peer_wait" and not self._behind_peer(state):
+                # The next match sees the peer's committed restore as a device hit.
+                self._forget(state, keep_arrival=True)
 
     def _query_flags(
         self, states: list[_Prefetch], *, now: float
@@ -1716,7 +1738,12 @@ class FlatMemoryCache:
                     self._finish_stream(state)
                 continue
             if not ready:
-                if near and not state.cancelled and not state.revoke_reason:
+                if (
+                    near
+                    and not state.cancelled
+                    and not state.revoke_reason
+                    and not self._behind_stream(state)
+                ):
                     self._stream_commit(state)
                 continue
             if failed == 2:
@@ -1724,6 +1751,13 @@ class FlatMemoryCache:
                     "Flat restore did not quiesce on every TP rank; "
                     "private GPU pages remain owned"
                 )
+            if (
+                self.split_reads
+                and not (failed or state.cancelled or state.revoke_reason)
+                and not self._behind_stream(state)
+                and not self._share_split_read(state)
+            ):
+                failed = 1
             if failed or state.cancelled or state.revoke_reason:
                 self.tree_linker.abort_prepared_load(state.prepared)
                 state.prepared = None
@@ -1739,6 +1773,17 @@ class FlatMemoryCache:
                     logger.warning(
                         "Flat read failed; recomputing request %s", state.req.rid
                     )
+            elif self._behind_stream(state):
+                # FLAT_MEMORY: Inserting now would adopt or extend another
+                # request's still-streaming pages; keep this read private (and
+                # its result unretired) until that stream finishes or fails.
+                if state.req.rid not in self._deferred_commit_rids:
+                    self._deferred_commit_rids.add(state.req.rid)
+                    logger.info(
+                        "Flat restore of %s waits for a layer-wise stream on its prefix",
+                        state.req.rid,
+                    )
+                continue
             else:
                 ready_ns = time.monotonic_ns()
                 self._commit(state)
@@ -1750,8 +1795,43 @@ class FlatMemoryCache:
                 # The result must be taken before forget_request drops it.
                 retired.append((state, self.cache_linker.take_load_result(state.req.rid)))
                 state.phase = "ready"
+            self._deferred_commit_rids.discard(state.req.rid)
             self.cache_linker.forget_request(state.req.rid)
         self._record_read_metrics_many(retired)
+
+    def _share_split_read(self, state: _Prefetch) -> bool:
+        # FLAT_MEMORY: Every rank must have split this read for the exchange to
+        # line up; a disagreement (one rank saw other media) recomputes instead.
+        split = [int(self.cache_linker.has_split_read(state.req.rid))]
+        lowest, highest = self._reduce_fused(
+            [(split, torch.distributed.ReduceOp.MIN), (split, torch.distributed.ReduceOp.MAX)]
+        )
+        if not highest[0]:
+            return True
+        if not lowest[0]:
+            logger.warning("Flat split read of %s disagreed across ranks", state.req.rid)
+            return False
+        self.cache_linker.share_read(state.req.rid)
+        return True
+
+    def _behind_stream(self, state: _Prefetch) -> bool:
+        # FLAT_MEMORY: True while state's key walks past another request's
+        # live stream anchor; rank-agreed, as streams and keys are.
+        return any(
+            other.req.rid != state.req.rid
+            and self._shares_path(state.key, other.key, other.read_anchor_tokens)
+            for other in self._streaming.values()
+        )
+
+    def _behind_peer(self, state: _Prefetch) -> bool:
+        # FLAT_MEMORY: A stream, or a restore still reading into private pages,
+        # that will publish the prefix state's own read would cover.
+        return self._behind_stream(state) or any(
+            other.phase == "read"
+            and other.req.rid != state.req.rid
+            and self._shares_path(state.key, other.key, other.read_anchor_tokens)
+            for other in self.prefetches.values()
+        )
 
     def _near_done(self, state: _Prefetch) -> bool:
         # FLAT_MEMORY: Admit once the rest of the read takes no longer than the
@@ -1993,6 +2073,10 @@ class FlatMemoryCache:
         ):
             # A stream's owner prefills in one chunk, so a failed read is known
             # before its result; it waits for a pass with that much budget.
+            return False
+        if not state.streaming and self._behind_stream(state):
+            # FLAT_MEMORY: Its prefill would insert under the stream's pages,
+            # which a failed read must still be able to drop.
             return False
         return state.phase == "ready"
 
@@ -2267,7 +2351,20 @@ class FlatMemoryCache:
             and self._node_start_tokens(node) < self.scope_shared_head_tokens
         ):
             return MEDIA_HINT_DRAM
+        if self._write_scope_hint == MEDIA_HINT_SSD and self._dram_has_room():
+            return MEDIA_HINT_DRAM
         return self._write_scope_hint
+
+    def _dram_has_room(self) -> bool:
+        if not self.scope_dram_first:
+            return False
+        now = time.monotonic()
+        # Sampled at most once a second: a capacity query takes allocator locks.
+        if now - self._dram_room_checked >= 1.0:
+            free = self.cache_linker.dram_free_fraction()
+            self._dram_room = free is not None and free > self.scope_dram_reserve_fraction
+            self._dram_room_checked = now
+        return self._dram_room
 
     @staticmethod
     def _node_start_tokens(node) -> int:

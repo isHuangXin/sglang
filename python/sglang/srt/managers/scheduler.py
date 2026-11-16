@@ -5844,6 +5844,9 @@ def configure_scheduler_process(
     # Config the process
     setproctitle.setproctitle(f"sglang::scheduler{prefix.replace(' ', '_')}")
     faulthandler.enable()
+    # `kill -USR2 <scheduler pid>` prints every thread's stack to the server log;
+    # unused elsewhere, and needs no ptrace rights.
+    faulthandler.register(signal.SIGUSR2, all_threads=True)
 
     # Configure the logger
     configure_logger(server_args, prefix=prefix)

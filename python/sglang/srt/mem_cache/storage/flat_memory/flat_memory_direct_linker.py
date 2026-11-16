@@ -472,6 +472,23 @@ class FlatMemoryDirectLinker(UnifiedCacheLinker):
                 else 0
             ),
         )
+        # FLAT_MEMORY: Split SSD restores of a node-shared store: each rank reads a
+        # contiguous run of layers and share_read broadcasts it to the others, so
+        # the node reads each page from SSD once instead of once per rank. A
+        # streamed restore needs every layer locally, so SSD layer-wise turns it off.
+        self.split_ssd_reads = (
+            bool(config.get("restore_split_ssd_reads", False))
+            and self.shared_store
+            and not config.get(
+                "layer_wise_restore_ssd", config.get("layer_wise_restore", False)
+            )
+        )
+        if self.split_ssd_reads and nnodes > 1:
+            raise ValueError("Flat restore_split_ssd_reads supports one node only")
+        self.split_chunk_bytes = int(config.get("restore_split_chunk_bytes", 256 << 20))
+        self._split_reads: dict[str, tuple[list[PoolTransfer], dict[int, int]]] = {}
+        self._split_group = None
+        self.split_received_bytes = 0
         self.backup_wait_seconds = float(config.get("backup_wait_seconds", 10.0))
         self.drain_timeout = float(config.get("drain_timeout", 30.0))
         if self.backup_wait_seconds < 0 or self.drain_timeout <= 0:
@@ -874,6 +891,12 @@ class FlatMemoryDirectLinker(UnifiedCacheLinker):
         with self._lock:
             return self._read_media.get(rid)
 
+    def dram_free_fraction(self) -> float | None:
+        # FLAT_MEMORY: allocator-free share of this process's local DRAM segments.
+        stats = self.manager.get_capacity_stats()
+        capacity = stats["dram_capacity_bytes"]
+        return stats["dram_free_bytes"] / capacity if capacity else None
+
     def read_bandwidth(self, medium: str) -> float | None:
         # FLAT_MEMORY: bytes/second over this medium's recent restores; None before any.
         with self._lock:
@@ -948,7 +971,11 @@ class FlatMemoryDirectLinker(UnifiedCacheLinker):
             medium, dram, ssd, mixed = self._media_counts(rid, transfers)
             with self._lock:
                 self._read_media[rid] = medium
-            args = (rid, transfers, ready_event, medium, dram, ssd, mixed, counter_index)
+            # FLAT_MEMORY: wait here, one thread per lease, never on a media reader.
+            # A later restore's event sits behind an earlier stream's GPU layer waits;
+            # blocked on a reader it would queue that stream's own read behind it.
+            self._wait_ready(ready_event)
+            args = (rid, transfers, medium, dram, ssd, mixed, counter_index)
             if medium == "ssd":
                 read = self._ssd_executor.submit(
                     self._read, *args, io_bytes=self._payload_bytes(transfers)
@@ -961,8 +988,9 @@ class FlatMemoryDirectLinker(UnifiedCacheLinker):
                 )
             )
         except Exception as error:
+            unsafe = isinstance(error, FlatUnsafeIOError)
             self._finish_read(
-                FlatLoadResult(rid, str(error)), result, counter_index, batch
+                FlatLoadResult(rid, str(error), unsafe=unsafe), result, counter_index, batch
             )
 
     def _read_finished(self, done, rid, result, counter_index, batch):
@@ -977,15 +1005,21 @@ class FlatMemoryDirectLinker(UnifiedCacheLinker):
         self._finish_read(value, result, counter_index, batch)
 
     def _read(
-        self, rid, transfers, ready_event, medium, dram, ssd, mixed, counter_index
+        self, rid, transfers, medium, dram, ssd, mixed, counter_index
     ) -> FlatLoadResult:
         started = time.perf_counter()
         failure = None
         unsafe = False
         try:
-            self._wait_ready(ready_event)
+            layers = None
             with self._lock:
                 signal = self._rid_signals.get(rid)
+                if self.split_ssd_reads and medium == "ssd":
+                    owners = self.layout.layer_owners(transfers, parts=self.tp_size)
+                    layers = frozenset(
+                        layer for layer, owner in owners.items() if owner == self.tp_rank
+                    )
+                    self._split_reads[rid] = (transfers, owners)
             self.transfer.read(
                 transfers,
                 medium=medium,
@@ -993,6 +1027,7 @@ class FlatMemoryDirectLinker(UnifiedCacheLinker):
                     rid, counter_index, done, total, layer
                 ),
                 signal=signal,
+                layers=layers,
             )
         except Exception as error:
             failure = f"{type(error).__name__}: {error}"
@@ -1083,6 +1118,32 @@ class FlatMemoryDirectLinker(UnifiedCacheLinker):
     def forget_request(self, rid: str) -> None:
         self.release_lookup(rid)
         self.take_load_result(rid)
+        with self._lock:
+            self._split_reads.pop(rid, None)
+
+    def has_split_read(self, rid: str) -> bool:
+        with self._lock:
+            return rid in self._split_reads
+
+    def share_read(self, rid: str) -> None:
+        # FLAT_MEMORY: Scheduler thread only, in rank-agreed order, after every
+        # rank's part of the read finished and before the pages are committed.
+        with self._lock:
+            transfers, owners = self._split_reads.pop(rid)
+        if self._split_group is None:
+            from sglang.srt.distributed import get_tp_group
+
+            tp_group = get_tp_group()
+            self._split_group = (tp_group.device_group, list(tp_group.ranks))
+        group, ranks = self._split_group
+        self.split_received_bytes += self.transfer.share_layers(
+            transfers,
+            owners=owners,
+            rank=self.tp_rank,
+            group=group,
+            group_ranks=ranks,
+            chunk_bytes=self.split_chunk_bytes,
+        )
 
     def num_completed_loads(self) -> int:
         with self._lock:

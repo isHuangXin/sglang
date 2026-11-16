@@ -61,6 +61,7 @@ class _Storage:
         self.progress = {}
         self.bandwidth = None
         self.consumers = []
+        self.dram_free = None
 
     def take_reclaimed_pages(self):
         pages, self.reclaimed_pages = self.reclaimed_pages, set()
@@ -127,6 +128,9 @@ class _Storage:
 
     def read_bandwidth(self, medium):
         return self.bandwidth
+
+    def dram_free_fraction(self):
+        return self.dram_free
 
     def layer_counter_for(self, rids):
         self.consumers.append(list(rids))
@@ -503,6 +507,27 @@ class TestFlatMemoryAdmission(CustomTestCase):
             ),
         )
 
+    def test_dram_first_sends_long_writes_to_dram_until_the_reserve(self):
+        """DRAM-first keeps an SSD-scoped write in DRAM while DRAM has more free
+        space than the reserve, and falls back to SSD once it is that full."""
+        req, state = self._restored()
+        node_id = self.cache.resolve_node_handle(state.hold_node).id
+        req.flat_media_hint = MEDIA_HINT_SSD
+        self.storage.offload_enabled = True
+        self.runtime.scope_dram_first = True
+        self.runtime.scope_dram_reserve_fraction = 0.25
+        for free in (0.5, 0.2, None):
+            self.runtime._dram_room_checked = float("-inf")
+            self.storage.dram_free = free
+            self.cache.resolve_node_handle(node_id).external_cache_stored = False
+            with self.runtime.write_scope(req):
+                self.runtime.offload_nodes([node_id])
+            self.storage.complete_backup(0)
+            self.runtime.poll()
+        self.assertEqual(
+            self.storage.media_hints, [MEDIA_HINT_DRAM, MEDIA_HINT_SSD, MEDIA_HINT_SSD]
+        )
+
     def test_scope_rules_follow_table_2_with_short_turn_before_agentic(self):
         classify = self.runtime._classify_scope
         tau = self.runtime.scope_short_turn_tokens
@@ -690,6 +715,71 @@ class TestFlatMemoryAdmission(CustomTestCase):
         retried = self._req(rid=req.rid)
         self.assertTrue(self.runtime.prefetches[retried.rid].bypass)
         self.assertNotIn(req.rid, self.runtime._no_restore_rids)
+
+    def test_failed_stream_survives_a_longer_restore_of_its_prefix(self):
+        """A second request on the same prefix finished its own read while the
+        first was still streaming; committing it extended the stream's pages, so
+        the stream's later read failure could not drop them and killed the server."""
+        self.runtime.layer_wise_restore = True
+        self.runtime.layer_wise_media = frozenset({"dram", "ssd"})
+        self.runtime.layer_wise_admit_lead = 1.0
+        self.runtime.layer_wise_prefill_tokens_per_s = 0.0
+        req, other = self._req(), self._req(rid="other", length=16)
+        self.runtime.poll()
+        self.runtime.prepare_admission([req, other], self._adder(), has_chunked_req=False)
+        state, other_state = (self.runtime.prefetches[r.rid] for r in (req, other))
+        self.assertEqual((state.phase, other_state.phase), ("read", "read"))
+        self.storage.bandwidth = 100.0
+        self.storage.progress[req.rid] = (50, 100)
+        self.runtime.poll()
+        self.assertTrue(state.streaming)
+        self.storage.complete(other.rid)
+        self.runtime.poll()
+        self.assertEqual(other_state.phase, "read")  # held private behind the stream
+        self.assertFalse(self.runtime.is_ready(other.rid))
+        self.storage.fail(req.rid)
+        self.runtime.poll()  # drops the stream's pages instead of failing closed
+        self.assertFalse(self.runtime._streaming)
+        self.runtime.poll()
+        self.assertEqual(other_state.phase, "ready")
+        self.assertTrue(self.runtime.is_ready(other.rid))
+        self.assertGreater(self._match_len(other), state.read_anchor_tokens)
+
+    def test_request_behind_a_stream_reuses_it_instead_of_rereading(self):
+        """A same-prefix request that arrives during a stream must not read the
+        streamed pages from storage again; it rematches them once the stream ends."""
+        req, state = self._streaming()
+        loaded_end = state.read_anchor_tokens + state.loaded_tokens
+        other = self._req(rid="other", length=16)
+        self.runtime.poll()
+        self.runtime.prepare_admission([other], self._adder(), has_chunked_req=False)
+        self.assertNotIn(other.rid, self.storage.queries)
+        self.assertNotIn(other.rid, self.storage.loads)
+        self.assertFalse(self.runtime.is_ready(other.rid))
+        self.storage.complete(req.rid)
+        self.runtime.poll()
+        self.assertFalse(self.runtime._streaming)
+        self.assertNotIn(other.rid, self.runtime.prefetches)
+        other.init_next_round_input(self.cache)
+        self.assertGreaterEqual(len(other.prefix_indices), loaded_end)
+
+    def test_request_behind_a_private_read_waits_for_it(self):
+        """Without layer-wise restore, a same-prefix request arriving while another
+        restore still reads privately must wait for it, not read the prefix again."""
+        req = self._req()
+        self.runtime.poll()
+        self.runtime.prepare_admission([req], self._adder(), has_chunked_req=False)
+        state = self.runtime.prefetches[req.rid]
+        self.assertEqual((state.phase, state.streaming), ("read", False))
+        other = self._req(rid="other", length=16)
+        self.assertNotIn(other.rid, self.storage.queries)
+        self.assertFalse(self.runtime.is_ready(other.rid))
+        self.storage.complete(req.rid)
+        self.runtime.poll()
+        self.assertEqual(state.phase, "ready")
+        self.assertNotIn(other.rid, self.runtime.prefetches)
+        other.init_next_round_input(self.cache)
+        self.assertGreaterEqual(len(other.prefix_indices), state.loaded_tokens)
 
     def test_reclaimed_page_lets_its_node_back_up_again(self):
         """After native reclamation, a node still marked stored would never be

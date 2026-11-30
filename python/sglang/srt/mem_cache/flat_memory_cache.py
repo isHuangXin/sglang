@@ -351,6 +351,11 @@ class FlatMemoryCache:
         self.lease_timeout = float(
             config.get("restore_lease_timeout", self.drain_timeout)
         )
+        # FLAT_MEMORY: Storage re-queries per purpose before recompute; experiments set
+        # it equal to the baselines' --hicache-storage-prefetch-retry-max-attempts.
+        self.refresh_attempts = int(config.get("restore_refresh_attempts", 2))
+        if self.refresh_attempts < 0:
+            raise ValueError("Flat restore_refresh_attempts must be non-negative")
         if self.prefetch_threshold < 0 or self.max_prefetch_tokens < cache.page_size:
             raise ValueError("Invalid Flat prefetch threshold or token budget")
         if not math.isfinite(self.drain_timeout) or self.drain_timeout <= 0:
@@ -1333,9 +1338,9 @@ class FlatMemoryCache:
             if reason == "storage_generation"
             else state.anchor_refresh_attempts
         )
-        # FLAT_MEMORY: Each purpose gets two submissions, not a per-generation budget.
+        # FLAT_MEMORY: Each purpose gets its own budget, not a per-generation one.
         exhausted = self._reduce(
-            [int(attempts >= 2 or now >= state.refresh_deadline)],
+            [int(attempts >= self.refresh_attempts or now >= state.refresh_deadline)],
             torch.distributed.ReduceOp.MAX,
         )[0]
         return not exhausted
